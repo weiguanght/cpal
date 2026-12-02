@@ -271,6 +271,39 @@ struct StreamInner {
     playing: bool,
 }
 
+impl Drop for StreamInner {
+    fn drop(&mut self) {
+        if !self.playing {
+            return;
+        }
+
+        // Releasing SCStream alone can leave replayd capturing into terminated queues.
+        // Keep the outputs alive while stopping, without waiting forever on teardown.
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.sc_stream.stop_with_ch(move |error| {
+            let result = match error {
+                Some(error) => Err(BackendSpecificError {
+                    description: format!("Failed to stop ScreenCaptureKit stream: {error}"),
+                }),
+                None => Ok(()),
+            };
+            // A late completion has no receiver after the teardown timeout is reported.
+            let _ = tx.send(result);
+        });
+        let result = rx
+            .recv_timeout(Duration::from_secs(3))
+            .map_err(|error| BackendSpecificError {
+                description: format!("Failed to stop ScreenCaptureKit stream: {error}"),
+            })
+            .and_then(|result| result);
+        if let Err(err) = result {
+            (self._delegate.inner().lock().unwrap())(StreamError::BackendSpecific {
+                err,
+            });
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Stream {
     inner: Rc<RefCell<StreamInner>>,
@@ -429,4 +462,61 @@ fn frames_to_duration(frames: usize, rate: crate::SampleRate) -> std::time::Dura
     let secs = secsf as u64;
     let nanos = ((secsf - secs as f64) * 1_000_000_000.0) as u32;
     std::time::Duration::new(secs, nanos)
+}
+
+#[cfg(test)]
+mod teardown_tests {
+    use super::*;
+    use std::sync::{mpsc, Arc, Mutex};
+
+    fn stream(playing: bool) -> (Stream, mpsc::Receiver<StreamError>) {
+        let (sender, receiver) = mpsc::channel();
+        let callback: delegate::ErrorCallback = Arc::new(Mutex::new(Box::new(move |error| {
+            sender.send(error).unwrap();
+        })));
+        let delegate = delegate::StreamDelegate::with(callback.clone());
+        // Never start capture: stopping this stream reports an error we can observe.
+        let filter = unsafe { sc::ContentFilter::cls().new() };
+        let sc_stream =
+            sc::Stream::with_delegate::<(), _>(&filter, &sc::StreamCfg::new(), delegate.as_ref());
+        let capturer = Capturer::with(CapturerInner {
+            current_data: Vec::new(),
+            config: StreamConfig {
+                channels: 2,
+                sample_rate: SampleRate(48_000),
+                buffer_size: crate::BufferSize::Default,
+            },
+            sample_format: SampleFormat::F32,
+            data_callback: Box::new(|_, _| {}),
+            error_callback: callback,
+        });
+        let stream = Stream::new(StreamInner {
+            _capturer: capturer,
+            sc_stream,
+            _delegate: delegate,
+            playing,
+        });
+        (stream, receiver)
+    }
+
+    #[test]
+    fn last_stream_owner_requests_stop() {
+        let (stream, errors) = stream(true);
+        let remaining_owner = stream.clone();
+        drop(stream);
+        assert!(matches!(errors.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        drop(remaining_owner);
+        let error = errors.recv_timeout(Duration::from_secs(4)).unwrap();
+        assert!(matches!(error, StreamError::BackendSpecific { .. }));
+        assert!(error
+            .to_string()
+            .contains("Failed to stop ScreenCaptureKit stream"));
+    }
+
+    #[test]
+    fn unstarted_stream_does_not_request_stop() {
+        let (stream, errors) = stream(false);
+        drop(stream);
+        assert!(errors.try_recv().is_err());
+    }
 }
