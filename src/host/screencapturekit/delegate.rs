@@ -1,6 +1,6 @@
 use std::sync::{Arc, Mutex};
 
-use cidre::sc::stream::{Delegate, DelegateImpl};
+use cidre::sc::stream::Delegate;
 use cidre::{define_obj_type, ns, objc, sc};
 
 use crate::{BackendSpecificError, StreamError};
@@ -8,9 +8,18 @@ use crate::{BackendSpecificError, StreamError};
 // Stream output and stop notifications can arrive on different queues.
 pub(super) type ErrorCallback = Arc<Mutex<Box<dyn FnMut(StreamError) + Send + 'static>>>;
 
-define_obj_type!(pub(super) StreamDelegate + DelegateImpl, ErrorCallback, STREAM_DELEGATE);
+// macOS 13 can deliver nil even though SCStreamDelegate declares a non-null error.
+#[objc::protocol(SCStreamDelegate)]
+trait NullableStopDelegate: objc::Obj {
+    #[objc::optional]
+    #[objc::msg_send(stream:didStopWithError:)]
+    fn stream_did_stop_with_optional_err(&mut self, stream: &sc::Stream, error: Option<&ns::Error>);
+}
+
+define_obj_type!(pub(super) StreamDelegate + NullableStopDelegateImpl, ErrorCallback, STREAM_DELEGATE);
 
 impl Delegate for StreamDelegate {}
+impl NullableStopDelegate for StreamDelegate {}
 
 impl StreamDelegate {
     fn report_stop(&self, error: &ns::Error) {
@@ -19,16 +28,24 @@ impl StreamDelegate {
 }
 
 #[objc::add_methods]
-impl DelegateImpl for StreamDelegate {
+impl NullableStopDelegateImpl for StreamDelegate {
     // Stream-stop notifications are separate from audio sample-buffer delivery.
     // https://developer.apple.com/documentation/screencapturekit/scstreamdelegate/stream(_:didstopwitherror:)
-    extern "C" fn impl_stream_did_stop_with_err(
+    extern "C" fn impl_stream_did_stop_with_optional_err(
         &mut self,
         _cmd: Option<&objc::Sel>,
         _stream: &sc::Stream,
-        error: &ns::Error,
+        error: Option<&ns::Error>,
     ) {
-        self.report_stop(error);
+        if let Some(error) = error {
+            self.report_stop(error);
+        } else {
+            (self.inner().lock().unwrap())(StreamError::BackendSpecific {
+                err: BackendSpecificError {
+                    description: "ScreenCaptureKit stopped capture without an NSError".to_owned(),
+                },
+            });
+        }
     }
 }
 
@@ -58,6 +75,31 @@ fn stream_stop_error(error: &ns::Error) -> StreamError {
 mod tests {
     use super::*;
     use cidre::objc::Obj;
+
+    #[objc::protocol(SCStreamDelegate)]
+    trait StopNotification: objc::Obj {
+        #[objc::optional]
+        #[objc::msg_send(stream:didStopWithError:)]
+        fn notify_stop(&mut self, stream: &sc::Stream, error: Option<&ns::Error>);
+    }
+
+    impl StopNotification for StreamDelegate {}
+
+    #[test]
+    fn nil_stop_error_does_not_crash_or_request_restart() {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let callback: ErrorCallback = Arc::new(Mutex::new(Box::new(move |error| {
+            sender.send(error).unwrap();
+        })));
+        let mut delegate = StreamDelegate::with(callback);
+        let filter = unsafe { sc::ContentFilter::cls().new() };
+        let stream =
+            sc::Stream::with_delegate::<(), _>(&filter, &sc::StreamCfg::new(), delegate.as_ref());
+        delegate.notify_stop(&stream, None);
+        let error = receiver.try_recv().unwrap();
+        assert!(matches!(error, StreamError::BackendSpecific { .. }));
+        assert!(error.to_string().contains("without an NSError"));
+    }
 
     fn capture_error(code: isize) -> cidre::arc::R<ns::Error> {
         // NSErrorDomain is an NSString backed by the framework's CFString constant.
