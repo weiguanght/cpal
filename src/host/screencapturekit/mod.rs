@@ -283,7 +283,12 @@ impl Drop for StreamInner {
         self.sc_stream.stop_with_ch(move |error| {
             let result = match error {
                 Some(error) => Err(BackendSpecificError {
-                    description: format!("Failed to stop ScreenCaptureKit stream: {error}"),
+                    description: format!(
+                        "Failed to stop ScreenCaptureKit stream: domain={}, code={}, {}",
+                        error.as_cf().domain(),
+                        error.code(),
+                        error.localized_description(),
+                    ),
                 }),
                 None => Ok(()),
             };
@@ -297,9 +302,7 @@ impl Drop for StreamInner {
             })
             .and_then(|result| result);
         if let Err(err) = result {
-            (self._delegate.inner().lock().unwrap())(StreamError::BackendSpecific {
-                err,
-            });
+            (self._delegate.inner().lock().unwrap())(StreamError::BackendSpecific { err });
         }
     }
 }
@@ -511,6 +514,9 @@ mod teardown_tests {
         assert!(error
             .to_string()
             .contains("Failed to stop ScreenCaptureKit stream"));
+        assert!(error
+            .to_string()
+            .contains("domain=com.apple.ScreenCaptureKit.SCStreamErrorDomain"));
     }
 
     #[test]
